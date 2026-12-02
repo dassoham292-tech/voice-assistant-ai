@@ -2,6 +2,13 @@
 
 Listens on the microphone, transcribes with ElevenLabs, replies with Gemini, and speaks the reply with ElevenLabs.
 
+## Screenshots
+
+<p align="center">
+  <img src="https://github.com/dassoham292-tech/voice-assistant-ai/assets/320080750/1" alt="Voice Assistant welcome screen" width="49%">
+  <img src="https://github.com/dassoham292-tech/voice-assistant-ai/assets/320080750/2" alt="Voice Assistant conversation screen" width="49%">
+</p>
+
 ## Setup
 
 ```bash
