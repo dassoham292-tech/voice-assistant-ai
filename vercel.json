@@ -1,0 +1,12 @@
+{
+  "builds": [
+    {
+      "src": "server.py",
+      "use": "@vercel/python",
+      "config": { "includeFiles": ["index.html"] }
+    }
+  ],
+  "routes": [
+    { "src": "/(.*)", "dest": "/server.py" }
+  ]
+}
