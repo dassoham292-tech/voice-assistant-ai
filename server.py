@@ -10,7 +10,6 @@ import re
 import threading
 from http import HTTPStatus
 from collections import OrderedDict
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -99,95 +98,102 @@ def take_turn(session_id, audio, mime):
     return {"transcript": heard, "reply": reply, "audio": spoken}
 
 
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, fmt, *args):
-        print(f"{self.address_string()} {fmt % args}")
-    def _host_ok(self):
-        if self.headers.get("Host", "") in ALLOWED_HOSTS:
-            return True
-        self._json(403, {"error": "Forbidden host."})
-        return False
-    def do_GET(self):
-        if not self._host_ok():
-            return
-        path, query = self._url()
-        if path == "/":
-            body = PAGE.read_bytes()
-            self._bytes(200, "text/html; charset=utf-8", body)
-            return
-        if path == "/api/session":
+def make_handler():
+    """Built only for local runs (python server.py). Kept out of module scope so
+    Vercel's Python runtime sees just the WSGI `app` below, not an http.server class."""
+    from http.server import BaseHTTPRequestHandler
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            print(f"{self.address_string()} {fmt % args}")
+        def _host_ok(self):
+            if self.headers.get("Host", "") in ALLOWED_HOSTS:
+                return True
+            self._json(403, {"error": "Forbidden host."})
+            return False
+        def do_GET(self):
+            if not self._host_ok():
+                return
+            path, query = self._url()
+            if path == "/":
+                body = PAGE.read_bytes()
+                self._bytes(200, "text/html; charset=utf-8", body)
+                return
+            if path == "/api/session":
+                session_id = self._session(query)
+                if not session_id:
+                    self._json(400, {"error": "Missing session."})
+                    return
+                self._json(200, {"turns": public_turns(session_id)})
+                return
+            self._json(404, {"error": "Not found."})
+
+        def do_DELETE(self):
+            if not self._host_ok():
+                return
+            path, query = self._url()
+            if path != "/api/session":
+                self._json(404, {"error": "Not found."})
+                return
             session_id = self._session(query)
             if not session_id:
                 self._json(400, {"error": "Missing session."})
                 return
-            self._json(200, {"turns": public_turns(session_id)})
-            return
-        self._json(404, {"error": "Not found."})
+            drop_session(session_id)
+            self._json(200, {"ok": True})
 
-    def do_DELETE(self):
-        if not self._host_ok():
-            return
-        path, query = self._url()
-        if path != "/api/session":
-            self._json(404, {"error": "Not found."})
-            return
-        session_id = self._session(query)
-        if not session_id:
-            self._json(400, {"error": "Missing session."})
-            return
-        drop_session(session_id)
-        self._json(200, {"ok": True})
+        def do_POST(self):
+            if not self._host_ok():
+                return
+            path, _ = self._url()
+            if path != "/api/turn":
+                self._json(404, {"error": "Not found."})
+                return
+            session_id = self.headers.get("X-Session-Id", "")
+            if not re.fullmatch(r"[A-Za-z0-9-]{8,80}", session_id):
+                self._json(400, {"error": "Missing session."})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+            except ValueError:
+                self._json(400, {"error": "Invalid Content-Length."})
+                return
+            if length <= 0 or length > MAX_AUDIO:
+                self._json(400, {"error": "Recording was empty or too long."})
+                return
+            audio = self.rfile.read(length)
+            mime = self.headers.get("Content-Type", "audio/webm")
+            try:
+                self._json(200, take_turn(session_id, audio, mime))
+            except va.ApiError as exc:
+                print(f"Error: {exc}")
+                code = exc.status if exc.status in (401, 403, 429) else 502
+                self._json(code, {"error": str(exc)})
+            except Exception as exc:
+                print(f"Error: {exc}")
+                self._json(502, {"error": str(exc)})
 
-    def do_POST(self):
-        if not self._host_ok():
-            return
-        path, _ = self._url()
-        if path != "/api/turn":
-            self._json(404, {"error": "Not found."})
-            return
-        session_id = self.headers.get("X-Session-Id", "")
-        if not re.fullmatch(r"[A-Za-z0-9-]{8,80}", session_id):
-            self._json(400, {"error": "Missing session."})
-            return
-        try:
-            length = int(self.headers.get("Content-Length", "0") or "0")
-        except ValueError:
-            self._json(400, {"error": "Invalid Content-Length."})
-            return
-        if length <= 0 or length > MAX_AUDIO:
-            self._json(400, {"error": "Recording was empty or too long."})
-            return
-        audio = self.rfile.read(length)
-        mime = self.headers.get("Content-Type", "audio/webm")
-        try:
-            self._json(200, take_turn(session_id, audio, mime))
-        except va.ApiError as exc:
-            print(f"Error: {exc}")
-            code = exc.status if exc.status in (401, 403, 429) else 502
-            self._json(code, {"error": str(exc)})
-        except Exception as exc:
-            print(f"Error: {exc}")
-            self._json(502, {"error": str(exc)})
+        def _url(self):
+            parsed = urlparse(self.path)
+            return parsed.path, parse_qs(parsed.query)
 
-    def _url(self):
-        parsed = urlparse(self.path)
-        return parsed.path, parse_qs(parsed.query)
+        def _session(self, query):
+            session_id = (query.get("id") or [""])[0]
+            if re.fullmatch(r"[A-Za-z0-9-]{8,80}", session_id):
+                return session_id
+            return ""
 
-    def _session(self, query):
-        session_id = (query.get("id") or [""])[0]
-        if re.fullmatch(r"[A-Za-z0-9-]{8,80}", session_id):
-            return session_id
-        return ""
+        def _json(self, code, payload):
+            self._bytes(code, "application/json", json.dumps(payload).encode())
 
-    def _json(self, code, payload):
-        self._bytes(code, "application/json", json.dumps(payload).encode())
+        def _bytes(self, code, content_type, body):
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
-    def _bytes(self, code, content_type, body):
-        self.send_response(code)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+    return Handler
 
 
 def app(environ, start_response):
@@ -250,7 +256,8 @@ def main():
     va.need("GEMINI_API_KEY")
     if not PAGE.exists():
         raise SystemExit(f"Missing {PAGE}")
-    httpd = ThreadingHTTPServer((HOST, PORT), Handler)
+    from http.server import ThreadingHTTPServer
+    httpd = ThreadingHTTPServer((HOST, PORT), make_handler())
     print(f"Voice assistant at http://{HOST}:{PORT}")
     try:
         httpd.serve_forever()
